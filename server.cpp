@@ -67,7 +67,7 @@
 // config file variables. parsed in main
 int port = 0;
 std::string log_level_str = "ERROR"; // ERROR by default but overwritten by config file
-int log_level = 30; //INFO == 10, WARNING == 20, ERROR == 30, DEBUG == 5, NOLOG == 100
+std::atomic<int> log_level{30}; //INFO == 10, WARNING == 20, ERROR == 30, DEBUG == 5, NOLOG == 100
 const int INFO = 10;
 const int WARNING = 20;
 const int ERROR = 30;
@@ -170,7 +170,7 @@ extern PersistentShell globalPersistentShell;
 // Forward declarations
 bool runCansendFallback(const std::string& command,
                         const std::string& taskId,
-                        const std::shared_ptr<bool>& activeFlag);
+                        const std::shared_ptr<std::atomic<bool>>& activeFlag);
 bool sendCanFrameRaw(const std::string& interface, const std::string& frameStr, std::string& error);
 
 // CAN Send Request structure for dedicated sender thread
@@ -179,13 +179,13 @@ struct CanSendRequest {
     std::string frameStr;
     std::string command;  // Full cansend command for fallback
     std::string taskId;
-    std::shared_ptr<bool> activeFlag;
+    std::shared_ptr<std::atomic<bool>> activeFlag;
     std::promise<bool> result;
     
     CanSendRequest(const std::string& iface, const std::string& frame, 
                    const std::string& cmd, const std::string& tid,
-                   std::shared_ptr<bool> active)
-        : interface(iface), frameStr(frame), command(cmd), taskId(tid), activeFlag(active) {}
+                   std::shared_ptr<std::atomic<bool>> active)
+        : interface(iface), frameStr(frame), command(cmd), taskId(tid), activeFlag(std::move(active)) {}
 };
 
 // Global queue and synchronization for CAN sender thread
@@ -196,17 +196,19 @@ std::atomic<bool> canSenderThreadRunning{true};
 
 // Configurable log path (can be set from config file or SERVER_LOG_PATH env var)
 static std::string g_logPath;
+static std::mutex g_logMutex;
 
 // Flag to request a full server restart (from client command)
 static std::atomic<bool> restartRequested{false};
 
-// Flag set by signal handler to request server shutdown
-static volatile sig_atomic_t shutdownRequested = 0;
+// Flag set by signal handler or client SHUTDOWN command to request server shutdown
+static std::atomic<bool> shutdownRequested{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "shutdownRequested must be lock-free for signal safety");
 static std::atomic<int> listeningSocketFd{-1};
 
 // Signal handler for SIGINT/SIGTERM to request graceful shutdown
 void shutdown_handler(int) {
-    shutdownRequested = 1;
+    shutdownRequested.store(true, std::memory_order_relaxed);
 }
 
 // Installed so SIGCHLD is caught. Reaping stays next to each vfork; a waitpid
@@ -225,9 +227,11 @@ void* get_in_addr(struct sockaddr* sa) {
 
 // Log events with timestamp
 void logEvent(int level, const std::string& message) {
-    if (level < log_level) {
+    if (level < log_level.load(std::memory_order_relaxed)) {
         return; // Skip logging if message severity is below configured log_level
     }
+
+    std::lock_guard<std::mutex> logLock(g_logMutex);
 
     // Determine log path (env override allowed)
     std::string logPath;
@@ -243,6 +247,11 @@ void logEvent(int level, const std::string& message) {
         #endif
     }
 
+    auto now = std::chrono::system_clock::now();
+    auto in_time_t = std::chrono::system_clock::to_time_t(now);
+    struct tm localTm{};
+    localtime_r(&in_time_t, &localTm);
+
     std::filesystem::path p(logPath);
     std::error_code ec;
     auto dir = p.parent_path();
@@ -252,9 +261,7 @@ void logEvent(int level, const std::string& message) {
         if (!std::filesystem::create_directories(dir, ec)) {
             std::cerr << "Failed to create log directory '" << dir.string() << "': " << ec.message() << "\n";
             // fallback to stderr
-            auto now = std::chrono::system_clock::now();
-            auto in_time_t = std::chrono::system_clock::to_time_t(now);
-            std::cerr << "[" << std::put_time(std::localtime(&in_time_t), "%Y-%m-%d %H:%M:%S") << "] [" << level << "] " << message << std::endl;
+            std::cerr << "[" << std::put_time(&localTm, "%Y-%m-%d %H:%M:%S") << "] [" << level << "] " << message << std::endl;
             return;
         } else {
             // best-effort make readable by shell
@@ -265,15 +272,11 @@ void logEvent(int level, const std::string& message) {
     std::ofstream log(logPath, std::ios::app);
     if (!log.is_open()) {
         std::cerr << "Failed to open log file '" << logPath << "': " << strerror(errno) << "\n";
-        auto now = std::chrono::system_clock::now();
-        auto in_time_t = std::chrono::system_clock::to_time_t(now);
-        std::cerr << "[" << std::put_time(std::localtime(&in_time_t), "%Y-%m-%d %H:%M:%S") << "] [" << level << "] " << message << std::endl;
+        std::cerr << "[" << std::put_time(&localTm, "%Y-%m-%d %H:%M:%S") << "] [" << level << "] " << message << std::endl;
         return;
     }
 
-    auto now = std::chrono::system_clock::now();
-    auto in_time_t = std::chrono::system_clock::to_time_t(now);
-    log << "[" << std::put_time(std::localtime(&in_time_t), "%Y-%m-%d %H:%M:%S") << "] [" << level << "] " << message << std::endl;
+    log << "[" << std::put_time(&localTm, "%Y-%m-%d %H:%M:%S") << "] [" << level << "] " << message << std::endl;
     log.flush();
     // ensure readable by shell
     chmod(logPath.c_str(), 0644); // ignore failure
@@ -325,7 +328,7 @@ void wakeListeningSocket() {
 }
 
 void requestGracefulShutdown() {
-    shutdownRequested = 1;
+    shutdownRequested.store(true, std::memory_order_relaxed);
     wakeListeningSocket();
 }
 
@@ -358,11 +361,11 @@ struct PersistentShell {
     int stdout_fd = -1;
     int stderr_fd = -1;
     std::mutex mutex;
-    bool alive = false;
+    std::atomic<bool> alive{false};
     
     bool start() {
         std::lock_guard<std::mutex> lock(mutex);
-        if (alive) return true;
+        if (alive.load()) return true;
         
         int stdin_pipe[2], stdout_pipe[2], stderr_pipe[2];
         if (pipe(stdin_pipe) == -1 || pipe(stdout_pipe) == -1 || pipe(stderr_pipe) == -1) {
@@ -653,12 +656,15 @@ bool sendCanViaDedicatedThread(const std::string& canBus,
                                const std::string& canFrame,
                                const std::string& command,
                                const std::string& taskId,
-                               const std::shared_ptr<bool>& activeFlag) {
+                               const std::shared_ptr<std::atomic<bool>>& activeFlag) {
     auto request = std::make_unique<CanSendRequest>(canBus, canFrame, command, taskId, activeFlag);
     auto future = request->result.get_future();
     
     {
         std::lock_guard<std::mutex> lock(canSendQueueMutex);
+        if (!canSenderThreadRunning.load()) {
+            return false;
+        }
         canSendQueue.push(std::move(request));
     }
     canSendQueueCV.notify_one();
@@ -680,16 +686,16 @@ void canSenderThreadFunc() {
         logEvent(WARNING, "Failed to set real-time scheduling for CAN sender thread: " + std::string(std::strerror(errno)));
     }
     
-    while (canSenderThreadRunning) {
+    for (;;) {
         std::unique_ptr<CanSendRequest> request;
         
         {
             std::unique_lock<std::mutex> lock(canSendQueueMutex);
             canSendQueueCV.wait(lock, [] {
-                return !canSendQueue.empty() || !canSenderThreadRunning;
+                return !canSendQueue.empty() || !canSenderThreadRunning.load();
             });
             
-            if (!canSenderThreadRunning && canSendQueue.empty()) {
+            if (!canSenderThreadRunning.load() && canSendQueue.empty()) {
                 break;
             }
             
@@ -733,17 +739,19 @@ void canSenderThreadFunc() {
 
 bool runCansendFallback(const std::string& command,
                         const std::string& taskId,
-                        const std::shared_ptr<bool>& activeFlag) {
+                        const std::shared_ptr<std::atomic<bool>>& activeFlag) {
     // If persistent shell is enabled, try it first
     if (use_persistent_shell) {
-        if (!globalPersistentShell.alive && !globalPersistentShell.start()) {
+        if (!globalPersistentShell.alive.load() && !globalPersistentShell.start()) {
             logEvent(WARNING, "Failed to start persistent shell, falling back to vfork");
             // Fall through to vfork method below
         } else {
             logEvent(DEBUG, "Using persistent shell for: " + command);
             bool success = globalPersistentShell.sendCommand(command);
             if (!success) {
-                *activeFlag = false;
+                if (activeFlag) {
+                    activeFlag->store(false);
+                }
                 std::string errorMsg = "Persistent shell command failed";
                 logEvent(ERROR, "Task " + taskId + " stopped: " + errorMsg);
                 std::lock_guard<std::mutex> lock(globalErrorMutex);
@@ -844,7 +852,9 @@ bool runCansendFallback(const std::string& command,
         }
 
         if (!success) {
-            *activeFlag = false;
+            if (activeFlag) {
+                activeFlag->store(false);
+            }
             logEvent(ERROR, "Task " + taskId + " stopped: " + errorMsg);
             std::lock_guard<std::mutex> lock(globalErrorMutex);
             globalTaskErrors[taskId] = errorMsg;
@@ -854,7 +864,9 @@ bool runCansendFallback(const std::string& command,
     } else {
         std::string errorMsg = std::string("fork() failed: ") + std::strerror(errno);
         logEvent(ERROR, "Task " + taskId + " fallback cansend fork failed: " + errorMsg);
-        *activeFlag = false;
+        if (activeFlag) {
+            activeFlag->store(false);
+        }
         {
             std::lock_guard<std::mutex> lock(globalErrorMutex);
             globalTaskErrors[taskId] = "fork() failed: system resource limit reached";
@@ -911,7 +923,7 @@ public:
                         std::unique_lock<std::mutex> lock(taskMutex);
                         queueCv.wait(lock, [this] { return stop.load() || !taskQueue.empty(); });
                         if (stop.load() && taskQueue.empty()) {
-                            return;
+                            break;
                         }
                         task = std::move(taskQueue.top());
                         taskQueue.pop();
@@ -923,6 +935,7 @@ public:
                         // Swallow exceptions so worker loop keeps running
                     }
                 }
+                registry.remove(std::this_thread::get_id());
             });
         }
 
@@ -964,7 +977,10 @@ public:
                         }
                     } while (rc == EINTR && !stop.load());
                     lock.lock();
-                    if (rc != 0) {
+                    if (rc != 0 || stop.load() || timedQueue.empty()) {
+                        continue;
+                    }
+                    if (timedQueue.top().runAt > std::chrono::steady_clock::now()) {
                         continue;
                     }
                 }
@@ -974,22 +990,26 @@ public:
                 lock.unlock();
                 {
                     std::lock_guard<std::mutex> queueLock(taskMutex);
-                    taskQueue.push(Task{task.priority, task.seq, std::move(task.func)});
+                    if (!stop.load()) {
+                        taskQueue.push(Task{task.priority, task.seq, std::move(task.func)});
+                    }
                 }
                 queueCv.notify_one();
                 lock.lock();
             }
+            lock.unlock();
+            registry.remove(std::this_thread::get_id());
         });
     }
 
     template <class F>
     void enqueue(int priority, F&& f) {
-        if (stop.load()) {
-            return;
-        }
         std::function<void()> fn(std::forward<F>(f));
         {
             std::lock_guard<std::mutex> lock(taskMutex);
+            if (stop.load()) {
+                return;
+            }
             taskQueue.push(Task{priority, seq++, std::move(fn)});
         }
         queueCv.notify_one();
@@ -999,9 +1019,6 @@ public:
     void enqueue_after(std::chrono::duration<Rep, Period> delay,
                        int priority,
                        F&& f) {
-        if (stop.load()) {
-            return;
-        }
         std::function<void()> fn(std::forward<F>(f));
         auto runAt = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(delay);
         TimedTask timedTask{runAt,
@@ -1010,22 +1027,29 @@ public:
                             std::move(fn)};
         {
             std::lock_guard<std::mutex> lock(timerMutex);
+            if (stop.load()) {
+                return;
+            }
             timedQueue.push(std::move(timedTask));
         }
         timerCv.notify_one();
     }
 
     ~ThreadPool() {
-        stop.store(true);
-        queueCv.notify_all();
+        {
+            std::lock_guard<std::mutex> tLock(timerMutex);
+            std::lock_guard<std::mutex> qLock(taskMutex);
+            stop.store(true);
+        }
         timerCv.notify_all();
+        queueCv.notify_all();
+        if (timerThread.joinable()) {
+            timerThread.join();
+        }
         for (auto& t : threads) {
             if (t.joinable()) {
                 t.join();
             }
-        }
-        if (timerThread.joinable()) {
-            timerThread.join();
         }
     }
 
@@ -1360,11 +1384,62 @@ int main(int argc, char* argv[]) {
         logEvent(INFO, "Available CAN interfaces: " + ifaceList);
     }
 
-    while (!shutdownRequested && !restartRequested.load()) {
+    // Per-client task state shared safely between client handler thread and ThreadPool workers
+    struct ClientSession {
+        std::mutex mutex;
+        std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> taskPauses;  // Paused tasks are kept but don't run
+        std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> taskActive;  // Active tasks get rescheduled
+        std::unordered_map<std::string, std::string> taskDetails;  // Task details for status
+    };
+
+    // Tracks each client connection so main() can wake and join all client threads before destroying pool
+    struct ActiveClient {
+        std::mutex fdMutex;
+        int fd;
+        std::atomic<bool> finished{false};
+        std::thread thread;
+
+        explicit ActiveClient(int clientFd) : fd(clientFd) {}
+
+        void requestStop() {
+            std::lock_guard<std::mutex> lock(fdMutex);
+            if (fd >= 0) {
+                ::shutdown(fd, SHUT_RDWR);
+            }
+        }
+
+        void closeFd() {
+            std::lock_guard<std::mutex> lock(fdMutex);
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
+    };
+
+    std::atomic<uint64_t> globalTaskCounter{0};
+    std::vector<std::unique_ptr<ActiveClient>> activeClients;
+    auto reapFinishedClients = [&]() {
+        for (auto it = activeClients.begin(); it != activeClients.end();) {
+            if ((*it)->finished.load()) {
+                if ((*it)->thread.joinable()) {
+                    (*it)->thread.join();
+                }
+                it = activeClients.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+
+    while (!shutdownRequested.load() && !restartRequested.load()) {
+        reapFinishedClients();
+
         sin_size = sizeof their_addr;
         new_fd = accept(sockfd, (struct sockaddr*)&their_addr, &sin_size);
         if (new_fd == -1) {
-            if (shutdownRequested) break;
+            if (shutdownRequested.load() || restartRequested.load()) break;
+            if (errno == EINTR) continue;
             logEvent(ERROR, "server: accept");
             std::perror("accept");
             continue;
@@ -1372,43 +1447,46 @@ int main(int argc, char* argv[]) {
         configureTcpKeepalive(new_fd);
 
         inet_ntop(their_addr.ss_family, get_in_addr((struct sockaddr*)&their_addr), s, sizeof s);
-        std::cout << "Connection from: " << s << std::endl;
-        logEvent(INFO, "Connection from: " + std::string(s));
+        std::string clientIp(s);
+        std::cout << "Connection from: " << clientIp << std::endl;
+        logEvent(INFO, "Connection from: " + clientIp);
 
-        // Create a new thread to handle the client communication
-        std::thread clientThread([new_fd, s, &pool]() {
-            registry.add(std::this_thread::get_id(), "client handler for " + std::string(s));
-            ThreadInfo info;
-            info.id = std::this_thread::get_id();
-            info.name = "client handler for " + std::string(s);
-            info.status = "running";
-            info.start_time = std::chrono::steady_clock::now();
+        auto client = std::make_unique<ActiveClient>(new_fd);
+        ActiveClient* clientPtr = client.get();
+
+        // Create a tracked thread to handle the client communication
+        client->thread = std::thread([clientPtr, new_fd, clientIp, &pool, &globalTaskCounter]() {
+            struct ClientCleanupGuard {
+                ActiveClient* client;
+                ~ClientCleanupGuard() {
+                    client->closeFd();
+                    registry.remove(std::this_thread::get_id());
+                    client->finished.store(true);
+                }
+            } cleanupGuard{clientPtr};
+
+            registry.add(std::this_thread::get_id(), "client handler for " + clientIp);
             std::array<char, MAXDATASIZE> buf;
-            int numbytes;
+            ssize_t numbytes;
             bool niceDisconnect = false;
             int priority = 5; // used when a command omits priority
-            std::string canInterface; //can0, vcan1, etc.
-            std::string canIdStr; //CAN ID and data in hex
             std::vector<pid_t> clientPids;  // Track PIDs of spawned processes
-            std::unordered_map<std::string, std::shared_ptr<bool>> taskPauses;  // Paused tasks are kept but don't run
-            std::unordered_map<std::string, std::shared_ptr<bool>> taskActive;  // Active tasks get rescheduled
-            std::unordered_map<std::string, std::string> taskDetails;  // Task details for status
-            std::atomic<int> taskCounter{0};  // For unique task IDs
+            auto session = std::make_shared<ClientSession>();
             std::unordered_map<std::string, std::function<void(const std::string& receivedMsg)>> commandMap;
 
             commandMap["SHUTDOWN"] = [&](const std::string&) {
-                logEvent(INFO, "Received SHUTDOWN command from " + std::string(s));
+                logEvent(INFO, "Received SHUTDOWN command from " + clientIp);
                 requestGracefulShutdown();
             };
 
             commandMap["DISCONNECT"] = [&](const std::string&) {
-                logEvent(INFO, "Received DISCONNECT command from " + std::string(s));
+                logEvent(INFO, "Received DISCONNECT command from " + clientIp);
                 send(new_fd, "Goodbye\n", 8, 0);
                 niceDisconnect = true;
             };
 
             commandMap["HELP"] = [&](const std::string&) {
-                logEvent(INFO, "Received HELP command from " + std::string(s));
+                logEvent(INFO, "Received HELP command from " + clientIp);
                 std::string helpText = 
                     "=== CAN Server Commands ===\n\n"
                     "CAN Message Commands:\n"
@@ -1439,18 +1517,19 @@ int main(int argc, char* argv[]) {
             };
 
             commandMap["notice me senpai"] = [&](const std::string&) {
-                logEvent(INFO, "Received 'notice me senpai' from " + std::string(s));
+                logEvent(INFO, "Received 'notice me senpai' from " + clientIp);
                 const char* resp = "Senpai noticed you! (^_^) Here's a cookie: *crunch*\n";
                 send(new_fd, resp, std::strlen(resp), 0);
             };
 
             commandMap["LIST_THREADS"] = [&](const std::string&) {
-                logEvent(INFO, "Received LIST_THREADS command from " + std::string(s));
-                send(new_fd, registry.toString().c_str(), registry.toString().size(), 0);
+                logEvent(INFO, "Received LIST_THREADS command from " + clientIp);
+                std::string threadsStr = registry.toString();
+                send(new_fd, threadsStr.c_str(), threadsStr.size(), 0);
             };
 
             commandMap["RESTART"] = [&](const std::string&) {
-                logEvent(INFO, "Received RESTART command from " + std::string(s));
+                logEvent(INFO, "Received RESTART command from " + clientIp);
                 send(new_fd, "Server restarting...\n", 21, 0);
                 restartRequested.store(true);
                 requestGracefulShutdown();
@@ -1461,10 +1540,10 @@ int main(int argc, char* argv[]) {
                 try {
                     std::thread::id threadId = std::thread::id(std::stoull(threadIdStr));
                     registry.remove(threadId);
-                    logEvent(INFO, "Removed thread " + threadIdStr + " as per request from " + std::string(s));
-                    send(new_fd, "Thread removed\n", 16, 0);
+                    logEvent(INFO, "Removed thread " + threadIdStr + " as per request from " + clientIp);
+                    send(new_fd, "Thread removed\n", 15, 0);
                 } catch (const std::exception& e) {
-                    logEvent(ERROR, "Invalid thread ID in KILL_THREAD command from " + std::string(s));
+                    logEvent(ERROR, "Invalid thread ID in KILL_THREAD command from " + clientIp);
                     send(new_fd, "Invalid thread ID\n", 18, 0);
                 }
             };
@@ -1472,34 +1551,39 @@ int main(int argc, char* argv[]) {
             commandMap["SET_LOG_LEVEL "] = [&](const std::string& msg) {
                 std::string levelStr = trim(msg.substr(14));
                 if (levelStr == "DEBUG") {
-                    log_level = DEBUG;
-                    log_level_str = "DEBUG";
+                    log_level.store(DEBUG, std::memory_order_relaxed);
                 } else if (levelStr == "INFO") {
-                    log_level = INFO;
-                    log_level_str = "INFO";
+                    log_level.store(INFO, std::memory_order_relaxed);
                 } else if (levelStr == "WARNING") {
-                    log_level = WARNING;
-                    log_level_str = "WARNING";
+                    log_level.store(WARNING, std::memory_order_relaxed);
                 } else if (levelStr == "ERROR") {
-                    log_level = ERROR;
-                    log_level_str = "ERROR";
+                    log_level.store(ERROR, std::memory_order_relaxed);
                 } else if (levelStr == "NOLOG") {
-                    log_level = NOLOG;
-                    log_level_str = "NOLOG";
+                    log_level.store(NOLOG, std::memory_order_relaxed);
                 } else {
-                    logEvent(ERROR, "Invalid log level in SET_LOG_LEVEL command from " + std::string(s));
+                    logEvent(ERROR, "Invalid log level in SET_LOG_LEVEL command from " + clientIp);
                     send(new_fd, "Invalid log level\n", 18, 0);
                     return;
                 }
-                logEvent(INFO, "Log level set to " + log_level_str + " as per request from " + std::string(s));
-                send(new_fd, ("Log level set to " + log_level_str + "\n").c_str(), log_level_str.size() + 16, 0);
+                logEvent(INFO, "Log level set to " + levelStr + " as per request from " + clientIp);
+                std::string resp = "Log level set to " + levelStr + "\n";
+                send(new_fd, resp.c_str(), resp.size(), 0);
             };
 
             commandMap["PAUSE "] = [&](const std::string& msg) {
                 std::string taskId = trim(msg.substr(6));
-                if (taskPauses.count(taskId)) {
-                    *taskPauses[taskId] = true;
-                    send(new_fd, ("Paused " + taskId + "\n").c_str(), ("Paused " + taskId + "\n").size(), 0);
+                bool found = false;
+                {
+                    std::lock_guard<std::mutex> lock(session->mutex);
+                    auto it = session->taskPauses.find(taskId);
+                    if (it != session->taskPauses.end() && it->second) {
+                        it->second->store(true);
+                        found = true;
+                    }
+                }
+                if (found) {
+                    std::string resp = "Paused " + taskId + "\n";
+                    send(new_fd, resp.c_str(), resp.size(), 0);
                 } else {
                     send(new_fd, "Task not found\n", 15, 0);
                 }
@@ -1507,38 +1591,64 @@ int main(int argc, char* argv[]) {
 
             commandMap["RESUME "] = [&](const std::string& msg) {
                 std::string taskId = trim(msg.substr(7));
-                if (taskPauses.count(taskId)) {
-                    *taskPauses[taskId] = false;
-                    send(new_fd, ("Resumed " + taskId + "\n").c_str(), ("Resumed " + taskId + "\n").size(), 0);
+                bool found = false;
+                {
+                    std::lock_guard<std::mutex> lock(session->mutex);
+                    auto it = session->taskPauses.find(taskId);
+                    if (it != session->taskPauses.end() && it->second) {
+                        it->second->store(false);
+                        found = true;
+                    }
+                }
+                if (found) {
+                    std::string resp = "Resumed " + taskId + "\n";
+                    send(new_fd, resp.c_str(), resp.size(), 0);
                 } else {
                     send(new_fd, "Task not found\n", 15, 0);
                 }
             };
 
             commandMap["LIST_TASKS"] = [&](const std::string&) {
+                struct TaskSnapshot {
+                    std::string id;
+                    std::string detail;
+                    bool active;
+                    bool paused;
+                };
+                std::vector<TaskSnapshot> snapshot;
+                {
+                    std::lock_guard<std::mutex> lock(session->mutex);
+                    snapshot.reserve(session->taskDetails.size());
+                    for (const auto& [id, detail] : session->taskDetails) {
+                        auto actIt = session->taskActive.find(id);
+                        auto pauseIt = session->taskPauses.find(id);
+                        bool isActive = (actIt != session->taskActive.end() && actIt->second) ? actIt->second->load() : false;
+                        bool isPaused = (pauseIt != session->taskPauses.end() && pauseIt->second) ? pauseIt->second->load() : false;
+                        snapshot.push_back(TaskSnapshot{id, detail, isActive, isPaused});
+                    }
+                }
+
                 std::string response = "Active tasks:\n";
-                for (const auto& [id, detail] : taskDetails) {
+                for (const auto& item : snapshot) {
                     std::string status;
-                    if (!*taskActive[id]) {
+                    std::string errMsg;
+                    if (!item.active) {
                         std::lock_guard<std::mutex> lock(globalErrorMutex);
-                        if (globalTaskErrors.count(id)) {
+                        auto errIt = globalTaskErrors.find(item.id);
+                        if (errIt != globalTaskErrors.end()) {
                             status = "stopped (error)";
+                            errMsg = errIt->second;
                         } else {
                             status = "stopped";
                         }
-                    } else if (*taskPauses[id]) {
+                    } else if (item.paused) {
                         status = "paused";
                     } else {
                         status = "running";
                     }
-                    response += id + ": " + detail + " (" + status + ")\n";
-                    
-                    // Include error message if available
-                    if (!*taskActive[id]) {
-                        std::lock_guard<std::mutex> lock(globalErrorMutex);
-                        if (globalTaskErrors.count(id)) {
-                            response += "  Error: " + globalTaskErrors[id] + "\n";
-                        }
+                    response += item.id + ": " + item.detail + " (" + status + ")\n";
+                    if (!errMsg.empty()) {
+                        response += "  Error: " + errMsg + "\n";
                     }
                 }
                 send(new_fd, response.c_str(), response.size(), 0);
@@ -1546,39 +1656,60 @@ int main(int argc, char* argv[]) {
 
             commandMap["KILL_TASK "] = [&](const std::string& msg) {
                 std::string taskId = trim(msg.substr(10));  // "KILL_TASK " is 10 chars
-                if (taskActive.count(taskId)) {
-                    *taskActive[taskId] = false;  // Stop rescheduling
-                    taskPauses.erase(taskId);
-                    taskDetails.erase(taskId);
-                    taskActive.erase(taskId);
+                bool found = false;
+                {
+                    std::lock_guard<std::mutex> lock(session->mutex);
+                    auto it = session->taskActive.find(taskId);
+                    if (it != session->taskActive.end()) {
+                        if (it->second) {
+                            it->second->store(false);  // Stop rescheduling
+                        }
+                        session->taskPauses.erase(taskId);
+                        session->taskDetails.erase(taskId);
+                        session->taskActive.erase(it);
+                        found = true;
+                    }
+                }
+                if (found) {
                     {
                         std::lock_guard<std::mutex> lock(globalErrorMutex);
                         globalTaskErrors.erase(taskId);  // Clean up error message
                     }
-                    logEvent(INFO, "Killed task " + taskId + " from " + std::string(s));
-                    send(new_fd, ("Task " + taskId + " killed\n").c_str(), ("Task " + taskId + " killed\n").size(), 0);
+                    logEvent(INFO, "Killed task " + taskId + " from " + clientIp);
+                    std::string resp = "Task " + taskId + " killed\n";
+                    send(new_fd, resp.c_str(), resp.size(), 0);
                 } else {
                     send(new_fd, "Task not found\n", 15, 0);
                 }
             };
 
             commandMap["KILL_ALL_TASKS"] = [&](const std::string&) {
-                logEvent(INFO, "Received KILL_ALL_TASKS command from " + std::string(s));
-                for (auto& [id, active] : taskActive) {
-                    *active = false;  // Stop all rescheduling
+                logEvent(INFO, "Received KILL_ALL_TASKS command from " + clientIp);
+                std::vector<std::string> killedIds;
+                {
+                    std::lock_guard<std::mutex> lock(session->mutex);
+                    killedIds.reserve(session->taskActive.size());
+                    for (auto& [id, active] : session->taskActive) {
+                        if (active) {
+                            active->store(false);  // Stop all rescheduling
+                        }
+                        killedIds.push_back(id);
+                    }
+                    session->taskPauses.clear();
+                    session->taskDetails.clear();
+                    session->taskActive.clear();
                 }
-                taskPauses.clear();
-                taskDetails.clear();
-                taskActive.clear();
                 {
                     std::lock_guard<std::mutex> lock(globalErrorMutex);
-                    globalTaskErrors.clear();  // Clean up all error messages
+                    for (const auto& id : killedIds) {
+                        globalTaskErrors.erase(id);
+                    }
                 }
                 send(new_fd, "All tasks killed\n", 17, 0);
             };
 
             commandMap["LIST_CAN_INTERFACES"] = [&](const std::string&) {
-                logEvent(INFO, "Received LIST_CAN_INTERFACES command from " + std::string(s));
+                logEvent(INFO, "Received LIST_CAN_INTERFACES command from " + clientIp);
                 std::string response;
                 {
                     std::lock_guard<std::mutex> lock(canInterfacesMutex);
@@ -1598,77 +1729,66 @@ int main(int argc, char* argv[]) {
                 send(new_fd, response.c_str(), response.size(), 0);
             };
 
-            auto runCansendCommand = [&](const std::string& canBus,
-                                         const std::string& canFrame,
-                                         const std::string& command,
-                                         const std::string& taskId,
-                                         const std::shared_ptr<bool>& activeFlag) -> bool {
-                // Submit to dedicated CAN sender thread
-                return sendCanViaDedicatedThread(canBus, canFrame, command, taskId, activeFlag);
-            };
-
             auto setupRecurringCansend = [&](const std::string& canBus,
                                              const std::string& canFrame,
                                              const std::string& commandString,
                                              int intervalMs,
                                              int priority,
-                                             ThreadPool& pool,
-                                             std::unordered_map<std::string, std::shared_ptr<bool>>& taskPauses,
-                                             std::unordered_map<std::string, std::shared_ptr<bool>>& taskActive,
-                                             std::unordered_map<std::string, std::string>& taskDetails,
-                                             std::atomic<int>& taskCounter) -> std::string {
-                std::string taskId = "task_" + std::to_string(taskCounter++);
-                auto pauseFlag = std::make_shared<bool>(false);
-                auto activeFlag = std::make_shared<bool>(true);
-                
-                taskPauses[taskId] = pauseFlag;
-                taskActive[taskId] = activeFlag;
-                taskDetails[taskId] = commandString + " every " + std::to_string(intervalMs) + "ms priority " + std::to_string(priority);
-                
-                // Capture shared_ptrs directly instead of accessing via maps
+                                             ThreadPool& targetPool,
+                                             const std::shared_ptr<ClientSession>& clientSession) -> std::string {
+                std::string taskId = "task_" + std::to_string(globalTaskCounter.fetch_add(1));
+                auto pauseFlag = std::make_shared<std::atomic<bool>>(false);
+                auto activeFlag = std::make_shared<std::atomic<bool>>(true);
+
+                {
+                    std::lock_guard<std::mutex> lock(clientSession->mutex);
+                    clientSession->taskPauses[taskId] = pauseFlag;
+                    clientSession->taskActive[taskId] = activeFlag;
+                    clientSession->taskDetails[taskId] = commandString + " every " + std::to_string(intervalMs) + "ms priority " + std::to_string(priority);
+                }
+
+                // Use weak_ptr inside the callback to avoid a shared_ptr reference cycle
                 auto recurring = std::make_shared<std::function<void()>>();
-                std::string busCopy = canBus; // snapshot the bus
-                std::string frameCopy = canFrame; // snapshot the frame
+                std::weak_ptr<std::function<void()>> weakRecurring = recurring;
+                std::string busCopy = canBus;
+                std::string frameCopy = canFrame;
                 std::string commandCopy = commandString;
-                int interval = intervalMs; // snapshot the interval
+                int interval = intervalMs;
 
-                auto enqueueRecurring = [&pool, interval, priority, recurring]() {
-                    pool.enqueue_after(std::chrono::milliseconds(interval),
-                                       priority,
-                                       [recurring]() {
-                                           try {
-                                               (*recurring)();
-                                           } catch (...) {
-                                               logEvent(ERROR, "Unhandled exception in recurring cansend task");
-                                           }
-                                       });
+                auto enqueueRecurring = [&targetPool, interval, priority](std::shared_ptr<std::function<void()>> fn) {
+                    targetPool.enqueue_after(std::chrono::milliseconds(interval),
+                                             priority,
+                                             [fn = std::move(fn)]() {
+                                                 try {
+                                                     (*fn)();
+                                                 } catch (...) {
+                                                     logEvent(ERROR, "Unhandled exception in recurring cansend task");
+                                                 }
+                                             });
                 };
 
-                // Capture the shared_ptrs by value, not by accessing maps
-                *recurring = [recurring,
-                               busCopy,
-                               frameCopy,
-                               commandCopy,
-                               interval,
-                               &pool,
-                               priority,
-                               taskId,
-                               pauseFlag,
-                               activeFlag,
-                               enqueueRecurring,
-                               &runCansendCommand]() mutable {
-                    if (!*activeFlag) return;
-                    
-                    if (!*pauseFlag) {
-                        runCansendCommand(busCopy, frameCopy, commandCopy, taskId, activeFlag);
+                *recurring = [weakRecurring,
+                              busCopy,
+                              frameCopy,
+                              commandCopy,
+                              taskId,
+                              pauseFlag,
+                              activeFlag,
+                              enqueueRecurring]() mutable {
+                    if (!activeFlag->load()) return;
+
+                    if (!pauseFlag->load()) {
+                        sendCanViaDedicatedThread(busCopy, frameCopy, commandCopy, taskId, activeFlag);
                     }
-                    
-                    if (*activeFlag) {
-                        enqueueRecurring();
+
+                    if (activeFlag->load()) {
+                        if (auto self = weakRecurring.lock()) {
+                            enqueueRecurring(std::move(self));
+                        }
                     }
                 };
 
-                enqueueRecurring();
+                enqueueRecurring(std::move(recurring));
                 return taskId;
             };
 
@@ -1677,21 +1797,23 @@ int main(int argc, char* argv[]) {
                                               const std::string& commandString,
                                               int delayMs,
                                               int priority,
-                                              ThreadPool& pool,
-                                              std::unordered_map<std::string, std::shared_ptr<bool>>& taskPauses,
-                                              std::unordered_map<std::string, std::shared_ptr<bool>>& taskActive,
-                                              std::unordered_map<std::string, std::string>& taskDetails,
-                                              std::atomic<int>& taskCounter) -> std::string {
-                std::string taskId = "task_" + std::to_string(taskCounter++);
-                auto pauseFlag = std::make_shared<bool>(false);
-                auto activeFlag = std::make_shared<bool>(true);
+                                              ThreadPool& targetPool,
+                                              const std::shared_ptr<ClientSession>& clientSession) -> std::string {
+                std::string taskId = "task_" + std::to_string(globalTaskCounter.fetch_add(1));
+                auto pauseFlag = std::make_shared<std::atomic<bool>>(false);
+                auto activeFlag = std::make_shared<std::atomic<bool>>(true);
 
-                taskPauses[taskId] = pauseFlag;
-                taskActive[taskId] = activeFlag;
-                taskDetails[taskId] = commandString + " once after " + std::to_string(delayMs) + "ms priority " + std::to_string(priority);
+                {
+                    std::lock_guard<std::mutex> lock(clientSession->mutex);
+                    clientSession->taskPauses[taskId] = pauseFlag;
+                    clientSession->taskActive[taskId] = activeFlag;
+                    clientSession->taskDetails[taskId] = commandString + " once after " + std::to_string(delayMs) + "ms priority " + std::to_string(priority);
+                }
 
+                // Use weak_ptr inside the callback to avoid a shared_ptr reference cycle
                 auto singleShot = std::make_shared<std::function<void()>>();
-                *singleShot = [singleShot,
+                std::weak_ptr<std::function<void()>> weakSingleShot = singleShot;
+                *singleShot = [weakSingleShot,
                                canBus,
                                canFrame,
                                commandString,
@@ -1699,36 +1821,43 @@ int main(int argc, char* argv[]) {
                                pauseFlag,
                                activeFlag,
                                priority,
-                               &pool,
-                               &taskDetails,
-                               &runCansendCommand]() mutable {
-                    if (!*activeFlag) {
+                               &targetPool,
+                               clientSession]() mutable {
+                    if (!activeFlag->load()) {
                         return;
                     }
 
-                    if (*pauseFlag) {
-                        pool.enqueue_after(std::chrono::milliseconds(50),
-                                           priority,
-                                           [singleShot]() {
-                                               (*singleShot)();
-                                           });
+                    if (pauseFlag->load()) {
+                        if (auto self = weakSingleShot.lock()) {
+                            targetPool.enqueue_after(std::chrono::milliseconds(50),
+                                                     priority,
+                                                     [self = std::move(self)]() {
+                                                         (*self)();
+                                                     });
+                        }
                         return;
                     }
 
-                    bool success = runCansendCommand(canBus, canFrame, commandString, taskId, activeFlag);
-                    if (success) {
-                        *activeFlag = false;
-                        taskDetails[taskId] = commandString + " once (completed)";
-                    } else {
-                        taskDetails[taskId] = commandString + " once (error)";
+                    bool success = sendCanViaDedicatedThread(canBus, canFrame, commandString, taskId, activeFlag);
+                    {
+                        std::lock_guard<std::mutex> lock(clientSession->mutex);
+                        if (success) {
+                            activeFlag->store(false);
+                        }
+                        auto it = clientSession->taskDetails.find(taskId);
+                        if (it != clientSession->taskDetails.end()) {
+                            it->second = success
+                                ? (commandString + " once (completed)")
+                                : (commandString + " once (error)");
+                        }
                     }
                 };
 
-                pool.enqueue_after(std::chrono::milliseconds(delayMs),
-                                   priority,
-                                   [singleShot]() {
-                                       (*singleShot)();
-                                   });
+                targetPool.enqueue_after(std::chrono::milliseconds(delayMs),
+                                         priority,
+                                         [singleShot = std::move(singleShot)]() {
+                                             (*singleShot)();
+                                         });
 
                 return taskId;
             };
@@ -1805,19 +1934,24 @@ int main(int argc, char* argv[]) {
                 return true;
             };
 
-            while (!niceDisconnect) {
-                if ((numbytes = recv(new_fd, buf.data(), MAXDATASIZE - 1, 0)) == -1) {
-                    logEvent(ERROR, "recv");
-                    perror("recv");
-                    exit(1);
+            while (!niceDisconnect && !shutdownRequested.load()) {
+                numbytes = recv(new_fd, buf.data(), MAXDATASIZE - 1, 0);
+                if (numbytes == -1) {
+                    if (errno == EINTR && !shutdownRequested.load()) {
+                        continue;
+                    }
+                    if (!shutdownRequested.load()) {
+                        logEvent(ERROR, "recv failed for " + clientIp + ": " + std::strerror(errno));
+                    }
+                    break;
                 } else if (numbytes == 0) {
-                    logEvent(INFO, "Client disconnected: " + std::string(s));
+                    logEvent(INFO, "Client disconnected: " + clientIp);
                     break;
                 }
 
                 buf[numbytes] = '\0';
                 std::string receivedMsg(buf.data(), static_cast<size_t>(numbytes));
-                logEvent(DEBUG, "Received from " + std::string(s) + ": " + receivedMsg);
+                logEvent(DEBUG, "Received from " + clientIp + ": " + receivedMsg);
 
                 bool handled = false;
                 for (const auto& pair : commandMap) {
@@ -1833,22 +1967,19 @@ int main(int argc, char* argv[]) {
                         CansendConfig cfg;
                         std::string errorMsg;
                         if (!parseCansendPayload(payload, priority, cfg, errorMsg)) {
-                            logEvent(ERROR, "Invalid SEND_TASK payload from " + std::string(s) + ": " + payload);
+                            logEvent(ERROR, "Invalid SEND_TASK payload from " + clientIp + ": " + payload);
                             send(new_fd, errorMsg.c_str(), errorMsg.size(), 0);
                             continue;
                         }
 
-                        logEvent(INFO, "Parsed SEND_TASK: " + cfg.canBus + " " + cfg.canIdData + " in " + std::to_string(cfg.intervalMs) + "ms priority " + std::to_string(cfg.priority) + " from " + std::string(s));
+                        logEvent(INFO, "Parsed SEND_TASK: " + cfg.canBus + " " + cfg.canIdData + " in " + std::to_string(cfg.intervalMs) + "ms priority " + std::to_string(cfg.priority) + " from " + clientIp);
                         std::string taskId = setupSingleShotCansend(cfg.canBus,
                                                                     cfg.canIdData,
                                                                     cfg.command,
                                                                     cfg.intervalMs,
                                                                     cfg.priority,
                                                                     *pool,
-                                                                    taskPauses,
-                                                                    taskActive,
-                                                                    taskDetails,
-                                                                    taskCounter);
+                                                                    session);
                         std::string response = "OK: SEND_TASK scheduled with task ID: " + taskId + "\n";
                         send(new_fd, response.c_str(), response.size(), 0);
                     } else if (receivedMsg.rfind("CANSEND#", 0) == 0) {
@@ -1856,26 +1987,23 @@ int main(int argc, char* argv[]) {
                         CansendConfig cfg;
                         std::string errorMsg;
                         if (!parseCansendPayload(payload, priority, cfg, errorMsg)) {
-                            logEvent(ERROR, "Invalid CANSEND payload from " + std::string(s) + ": " + payload);
+                            logEvent(ERROR, "Invalid CANSEND payload from " + clientIp + ": " + payload);
                             send(new_fd, errorMsg.c_str(), errorMsg.size(), 0);
                             continue;
                         }
 
-                        logEvent(INFO, "Parsed CANSEND: " + cfg.canBus + " " + cfg.canIdData + " every " + std::to_string(cfg.intervalMs) + "ms priority " + std::to_string(cfg.priority) + " from " + std::string(s));
+                        logEvent(INFO, "Parsed CANSEND: " + cfg.canBus + " " + cfg.canIdData + " every " + std::to_string(cfg.intervalMs) + "ms priority " + std::to_string(cfg.priority) + " from " + clientIp);
                         std::string taskId = setupRecurringCansend(cfg.canBus,
                                                                    cfg.canIdData,
                                                                    cfg.command,
                                                                    cfg.intervalMs,
                                                                    cfg.priority,
                                                                    *pool,
-                                                                   taskPauses,
-                                                                   taskActive,
-                                                                   taskDetails,
-                                                                   taskCounter);
+                                                                   session);
                         std::string response = "OK: CANSEND scheduled with task ID: " + taskId + "\n";
                         send(new_fd, response.c_str(), response.size(), 0);
                     } else {
-                        logEvent(WARNING, "Unknown command from " + std::string(s) + ": " + receivedMsg);
+                        logEvent(WARNING, "Unknown command from " + clientIp + ": " + receivedMsg);
                         std::string response = "Unknown command: " + receivedMsg;
                         send(new_fd, response.c_str(), response.size(), 0);
                     }
@@ -1883,24 +2011,27 @@ int main(int argc, char* argv[]) {
             }
 
             // Clean up all tasks on disconnect
-            logEvent(INFO, "Cleaning up tasks for disconnected client: " + std::string(s));
-            for (auto& [id, active] : taskActive) {
-                *active = false;  // Stop all task rescheduling
-                logEvent(DEBUG, "Stopped task " + id + " for client " + std::string(s));
+            logEvent(INFO, "Cleaning up tasks for disconnected client: " + clientIp);
+            std::vector<std::string> clientTaskIds;
+            {
+                std::lock_guard<std::mutex> lock(session->mutex);
+                clientTaskIds.reserve(session->taskActive.size());
+                for (auto& [id, active] : session->taskActive) {
+                    if (active) {
+                        active->store(false);  // Stop all task rescheduling
+                    }
+                    clientTaskIds.push_back(id);
+                    logEvent(DEBUG, "Stopped task " + id + " for client " + clientIp);
+                }
+                session->taskPauses.clear();
+                session->taskDetails.clear();
+                session->taskActive.clear();
             }
-            taskPauses.clear();
-            taskDetails.clear();
-            taskActive.clear();
             {
                 std::lock_guard<std::mutex> lock(globalErrorMutex);
-                // taskActive was just cleared, so this cannot tell which task_* errors
-                // belonged to this client. Drop every task_* entry.
-                for (auto it = globalTaskErrors.begin(); it != globalTaskErrors.end();) {
-                    if (it->first.find("task_") == 0) {
-                        logEvent(DEBUG, "Cleaned up error for task " + it->first);
-                        it = globalTaskErrors.erase(it);
-                    } else {
-                        ++it;
+                for (const auto& id : clientTaskIds) {
+                    if (globalTaskErrors.erase(id) > 0) {
+                        logEvent(DEBUG, "Cleaned up error for task " + id);
                     }
                 }
             }
@@ -1914,12 +2045,9 @@ int main(int argc, char* argv[]) {
                 }
             }
             clientPids.clear();
-
-            close(new_fd);
-            registry.remove(std::this_thread::get_id());
         });
 
-        clientThread.detach();
+        activeClients.push_back(std::move(client));
     }
     // Begin shutdown sequence
     logEvent(INFO, "Server shutdown requested, performing cleanup");
@@ -1928,13 +2056,33 @@ int main(int argc, char* argv[]) {
     close(sockfd);
     listeningSocketFd.store(-1);
 
+    // Wake and join all client threads before destroying ThreadPool
+    logEvent(INFO, "Stopping and joining active client threads");
+    for (auto& client : activeClients) {
+        client->requestStop();
+    }
+    for (auto& client : activeClients) {
+        if (client->thread.joinable()) {
+            client->thread.join();
+        }
+    }
+    activeClients.clear();
+
+    // Destroy ThreadPool before stopping CAN sender thread so in-flight worker tasks can complete
+    logEvent(INFO, "Stopping thread pool");
+    pool.reset();
+
     // Stop the CAN sender thread
     logEvent(INFO, "Stopping CAN sender thread");
-    canSenderThreadRunning = false;
+    {
+        std::lock_guard<std::mutex> lock(canSendQueueMutex);
+        canSenderThreadRunning.store(false);
+    }
     canSendQueueCV.notify_all();
     if (canSenderThread.joinable()) {
         canSenderThread.join();
     }
+    registry.remove(canSenderThread.get_id());
     logEvent(INFO, "CAN sender thread stopped");
 
     // Stop persistent shell if running
