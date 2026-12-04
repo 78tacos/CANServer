@@ -7,21 +7,32 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-24.04
     
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
     
     - name: Setup environment
       run: |
         g++ --version
         make --version
     
+    - name: Install test dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libgtest-dev
+    
     - name: Build server
       run: make output/server
+    
+    - name: Run unit tests
+      run: make test
     
     - name: Verify build
       run: |
@@ -54,7 +65,7 @@ jobs:
         ldd artifacts/server-static || echo "Fully static (no dependencies)"
     
     - name: Upload artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: can-server-binaries
         path: |
@@ -72,7 +83,7 @@ jobs:
     
     - name: Upload release archives
       if: github.ref == 'refs/heads/main'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: release-archives
         path: |
@@ -85,7 +96,7 @@ jobs:
     
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
     
     - name: Install ARM64 cross-compiler
       run: |
@@ -134,7 +145,7 @@ jobs:
         aarch64-linux-gnu-readelf -d artifacts-arm64/server-arm64-static | grep NEEDED || echo "Fully static (no dependencies)"
     
     - name: Upload ARM64 artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: can-server-arm64-binaries
         path: artifacts-arm64/*
@@ -150,7 +161,7 @@ jobs:
     
     - name: Upload ARM64 release archives
       if: github.ref == 'refs/heads/main'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: release-archives-arm64
         path: |
