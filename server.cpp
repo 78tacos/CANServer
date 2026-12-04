@@ -1061,7 +1061,7 @@ public:
                 timedQueue.pop();
                 lock.unlock();
                 bool pushed = false;
-                bool droppedFull = false;
+                bool workerQueueFull = false;
                 {
                     std::lock_guard<std::mutex> queueLock(taskMutex);
                     if (!stop.load()) {
@@ -1069,14 +1069,21 @@ public:
                             taskQueue.push(Task{task.priority, task.seq, std::move(task.func)});
                             pushed = true;
                         } else {
-                            droppedFull = true;
+                            workerQueueFull = true;
                         }
                     }
                 }
                 if (pushed) {
                     queueCv.notify_one();
-                } else if (droppedFull) {
-                    logEvent(WARNING, "ThreadPool worker queue full (" + std::to_string(maxPendingTasks) + "), dropping scheduled task");
+                } else if (workerQueueFull) {
+                    // This callback sends the frame and reschedules or clears the task.
+                    // Park it again so a full worker queue delays it instead of dropping it.
+                    task.runAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+                    lock.lock();
+                    if (!stop.load()) {
+                        timedQueue.push(std::move(task));
+                    }
+                    continue;
                 }
                 lock.lock();
             }
@@ -1468,8 +1475,19 @@ int main(int argc, char* argv[]) {
     struct ClientSession {
         std::mutex mutex;
         std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> taskPauses;  // Paused tasks are kept but don't run
-        std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> taskActive;  // Active tasks get rescheduled
+        std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> taskActive;  // Active tasks get rescheduled; stopped ones stay listed
         std::unordered_map<std::string, std::string> taskDetails;  // Task details for status
+
+        // Requires mutex. Stopped tasks stay in taskActive for LIST_TASKS and do not count.
+        size_t activeTaskCount() const {
+            size_t count = 0;
+            for (const auto& entry : taskActive) {
+                if (entry.second && entry.second->load()) {
+                    ++count;
+                }
+            }
+            return count;
+        }
     };
 
     // Tracks each client connection so main() can wake and join all client threads before destroying pool
@@ -1824,7 +1842,7 @@ int main(int argc, char* argv[]) {
 
                 {
                     std::lock_guard<std::mutex> lock(clientSession->mutex);
-                    if (clientSession->taskActive.size() >= MAX_TASKS_PER_CLIENT) {
+                    if (clientSession->activeTaskCount() >= MAX_TASKS_PER_CLIENT) {
                         errorOut = "ERROR: Maximum tasks per client (" + std::to_string(MAX_TASKS_PER_CLIENT) + ") reached\n";
                         return "";
                     }
@@ -1903,7 +1921,7 @@ int main(int argc, char* argv[]) {
 
                 {
                     std::lock_guard<std::mutex> lock(clientSession->mutex);
-                    if (clientSession->taskActive.size() >= MAX_TASKS_PER_CLIENT) {
+                    if (clientSession->activeTaskCount() >= MAX_TASKS_PER_CLIENT) {
                         errorOut = "ERROR: Maximum tasks per client (" + std::to_string(MAX_TASKS_PER_CLIENT) + ") reached\n";
                         return "";
                     }
