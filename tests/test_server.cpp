@@ -20,7 +20,7 @@ bool isValidCanInterface(const std::string& iface) {
     return iface == "vcan0" || iface == "can0" || iface == "vcan1";
 }
 
-bool parseCansendPayload(const std::string& payload, int defaultPriority, std::string& command, std::string& canIdData, std::string& canBus, int& intervalMs, int& priority, std::string& errorMsg) {
+bool parseCansendPayload(const std::string& payload, int defaultPriority, std::string& command, std::string& canIdData, std::string& canBus, int& intervalMs, int& priority, std::string& errorMsg, int minIntervalMs = 0) {
     std::vector<std::string> parts;
     std::stringstream ss(payload);
     std::string part;
@@ -68,6 +68,11 @@ bool parseCansendPayload(const std::string& payload, int defaultPriority, std::s
 
     if (intervalMs < 0) {
         errorMsg = "ERROR: Time value must be non-negative\n";
+        return false;
+    }
+
+    if (intervalMs < minIntervalMs) {
+        errorMsg = "ERROR: Recurring interval must be at least " + std::to_string(minIntervalMs) + "ms\n";
         return false;
     }
 
@@ -172,6 +177,16 @@ TEST_F(CansendParserTest, OnlyId) {
 TEST_F(CansendParserTest, ZeroTime) {
     ASSERT_TRUE(parseCansendPayload("123#deadbeef#0#vcan0", 5, command, canIdData, canBus, intervalMs, priority, errorMsg));
     EXPECT_EQ(intervalMs, 0);
+}
+
+TEST_F(CansendParserTest, ZeroTimeRejectedForRecurring) {
+    ASSERT_FALSE(parseCansendPayload("123#deadbeef#0#vcan0", 5, command, canIdData, canBus, intervalMs, priority, errorMsg, 1));
+    EXPECT_NE(errorMsg.find("Recurring interval must be at least 1ms"), std::string::npos);
+}
+
+TEST_F(CansendParserTest, MinRecurringIntervalAccepted) {
+    ASSERT_TRUE(parseCansendPayload("123#deadbeef#1#vcan0", 5, command, canIdData, canBus, intervalMs, priority, errorMsg, 1));
+    EXPECT_EQ(intervalMs, 1);
 }
 
 TEST_F(CansendParserTest, UppercaseHexPrefix) {
