@@ -47,7 +47,7 @@ int main(int argc, char* argv[]) {
     std::filesystem::path configFilePath(argv[1]);
 
     if (!std::filesystem::is_regular_file(configFilePath)) {
-        std::cerr << std::format("Error opening config file: {}\n", *argv);
+        std::cerr << std::format("Error opening config file: {}\n", argv[1]);
         return 1;
     }
 
@@ -97,6 +97,7 @@ int main(int argc, char* argv[]) {
 
     if (p == nullptr) {
         std::cerr << "client: failed to connect\n";
+        freeaddrinfo(servinfo);
         return 2;
     }
 
@@ -108,12 +109,8 @@ int main(int argc, char* argv[]) {
 
     std::array<char, MAXDATASIZE> buf;
     std::string userInput;
-    bool niceExit = false;
 
-    while (niceExit == false) {
-        std::cout << "> ";
-        std::getline(std::cin, userInput);
-
+    while (std::cout << "> " && std::getline(std::cin, userInput)) {
         if (userInput.empty()) {
             continue;
         }

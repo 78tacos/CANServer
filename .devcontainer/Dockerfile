@@ -35,8 +35,9 @@ RUN chown -R canuser:canuser /build
 # Switch to canuser before building to avoid root-owned artifacts
 USER canuser
 
-# Build the server
-RUN make server LDFLAGS="-static -pthread"
+# Build the server statically and verify no dynamic library dependencies
+RUN make server LDFLAGS="-static -pthread" \
+    && ! readelf -d output/server 2>/dev/null | grep -q '(NEEDED)'
 
 
 FROM debian:trixie-slim AS runtime
