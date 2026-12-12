@@ -6,14 +6,14 @@
 #include <vector>
 #include <sstream>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <future>
 
-// Local copies so the parser tests do not link server.cpp.
-std::string trim(const std::string& str) {
-    size_t first = str.find_first_not_of(' ');
-    if (first == std::string::npos) return "";
-    size_t last = str.find_last_not_of(' ');
-    return str.substr(first, (last - first + 1));
-}
+#define CANSERVER_NO_MAIN
+#include "../server.cpp"
+
+namespace parser_test {
 
 // Stand-in for interface discovery. Only the names these tests use are accepted.
 bool isValidCanInterface(const std::string& iface) {
@@ -80,6 +80,10 @@ bool parseCansendPayload(const std::string& payload, int defaultPriority, std::s
     command = "cansend " + canBus + " " + canIdData;
     return true;
 }
+
+} // namespace parser_test
+
+using parser_test::parseCansendPayload;
 
 // Test fixture for parseCansendPayload tests
 class CansendParserTest : public ::testing::Test {
@@ -202,6 +206,112 @@ TEST_F(CansendParserTest, PriorityZero) {
 TEST_F(CansendParserTest, PriorityNine) {
     ASSERT_TRUE(parseCansendPayload("123#deadbeef#1000#vcan0#9", 5, command, canIdData, canBus, intervalMs, priority, errorMsg));
     EXPECT_EQ(priority, 9);
+}
+
+TEST(ThreadPoolTest, FullWorkerQueueDoesNotDropDueScheduledTasks) {
+    ThreadPool pool(1, 2);
+    std::promise<void> workerEntered;
+    std::promise<void> releaseWorker;
+    auto releaseFuture = releaseWorker.get_future().share();
+
+    ASSERT_TRUE(pool.enqueue(5, [&workerEntered, releaseFuture]() {
+        workerEntered.set_value();
+        releaseFuture.wait();
+    }));
+    ASSERT_EQ(workerEntered.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    // Fill the worker queue to its maxPendingTasks capacity (2).
+    std::atomic<int> immediateRan{0};
+    ASSERT_TRUE(pool.enqueue(5, [&immediateRan]() { immediateRan.fetch_add(1); }));
+    ASSERT_TRUE(pool.enqueue(5, [&immediateRan]() { immediateRan.fetch_add(1); }));
+    ASSERT_FALSE(pool.enqueue(5, []() {}));
+
+    // Schedule a timed task that becomes due while the worker queue is completely full.
+    std::promise<void> scheduledRan;
+    auto scheduledFuture = scheduledRan.get_future();
+    ASSERT_TRUE(pool.enqueue_after(std::chrono::milliseconds(10), 5, [&scheduledRan]() {
+        scheduledRan.set_value();
+    }));
+
+    // Wait past the scheduled deadline while the worker queue stays full.
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    releaseWorker.set_value();
+
+    ASSERT_EQ(scheduledFuture.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(immediateRan.load(), 2);
+}
+
+TEST(ThreadPoolTest, DestructionUnblocksTimerWaitingOnFullQueue) {
+    std::promise<void> releaseWorker;
+    auto releaseFuture = releaseWorker.get_future().share();
+    std::thread unblocker;
+    {
+        ThreadPool pool(1, 1);
+        std::promise<void> workerEntered;
+        ASSERT_TRUE(pool.enqueue(5, [&workerEntered, releaseFuture]() {
+            workerEntered.set_value();
+            releaseFuture.wait();
+        }));
+        ASSERT_EQ(workerEntered.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+        // Fill the single worker queue slot and let a due timed task block waiting for space.
+        ASSERT_TRUE(pool.enqueue(5, []() {}));
+        ASSERT_TRUE(pool.enqueue_after(std::chrono::milliseconds(5), 5, []() {}));
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+        // Release worker asynchronously right as destructor runs so shutdown completes cleanly.
+        unblocker = std::thread([&releaseWorker]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            releaseWorker.set_value();
+        });
+    }
+    if (unblocker.joinable()) {
+        unblocker.join();
+    }
+    SUCCEED();
+}
+
+TEST(ClientSessionTest, InactiveTasksDoNotExhaustTaskLimitAndArePruned) {
+    ClientSession session;
+    constexpr size_t cap = 4;
+    std::vector<std::shared_ptr<std::atomic<bool>>> flags;
+
+    for (size_t i = 0; i < cap; ++i) {
+        auto pause = std::make_shared<std::atomic<bool>>(false);
+        auto active = std::make_shared<std::atomic<bool>>(true);
+        std::vector<std::string> pruned;
+        ASSERT_TRUE(session.reserveTaskSlot("task_" + std::to_string(i), pause, active, "detail", pruned, cap));
+        EXPECT_TRUE(pruned.empty());
+        flags.push_back(active);
+    }
+
+    // While all slots are active, reserving another task must fail.
+    {
+        auto pause = std::make_shared<std::atomic<bool>>(false);
+        auto active = std::make_shared<std::atomic<bool>>(true);
+        std::vector<std::string> pruned;
+        EXPECT_FALSE(session.reserveTaskSlot("task_blocked", pause, active, "detail", pruned, cap));
+        EXPECT_TRUE(pruned.empty());
+    }
+
+    // Mark two tasks inactive (e.g., completed single-shot or stopped recurring tasks).
+    flags[0]->store(false);
+    flags[2]->store(false);
+
+    // Reserving a new task succeeds and prunes inactive entries so maps stay bounded.
+    {
+        auto pause = std::make_shared<std::atomic<bool>>(false);
+        auto active = std::make_shared<std::atomic<bool>>(true);
+        std::vector<std::string> pruned;
+        ASSERT_TRUE(session.reserveTaskSlot("task_new", pause, active, "detail", pruned, cap));
+        ASSERT_EQ(pruned.size(), 2u);
+        EXPECT_EQ(session.taskActive.size(), 3u);
+        EXPECT_EQ(session.taskPauses.size(), 3u);
+        EXPECT_EQ(session.taskDetails.size(), 3u);
+        EXPECT_EQ(session.taskActive.count("task_0"), 0u);
+        EXPECT_EQ(session.taskActive.count("task_2"), 0u);
+        EXPECT_EQ(session.taskActive.count("task_new"), 1u);
+    }
 }
 
 int main(int argc, char **argv) {
