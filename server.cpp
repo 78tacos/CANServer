@@ -1000,6 +1000,7 @@ public:
                         task = std::move(taskQueue.top());
                         taskQueue.pop();
                     }
+                    queueSpaceCv.notify_one();
 
                     try {
                         task.func();
@@ -1061,22 +1062,18 @@ public:
                 timedQueue.pop();
                 lock.unlock();
                 bool pushed = false;
-                bool droppedFull = false;
                 {
-                    std::lock_guard<std::mutex> queueLock(taskMutex);
+                    std::unique_lock<std::mutex> queueLock(taskMutex);
+                    queueSpaceCv.wait(queueLock, [this] {
+                        return stop.load() || taskQueue.size() < maxPendingTasks;
+                    });
                     if (!stop.load()) {
-                        if (taskQueue.size() < maxPendingTasks) {
-                            taskQueue.push(Task{task.priority, task.seq, std::move(task.func)});
-                            pushed = true;
-                        } else {
-                            droppedFull = true;
-                        }
+                        taskQueue.push(Task{task.priority, task.seq, std::move(task.func)});
+                        pushed = true;
                     }
                 }
                 if (pushed) {
                     queueCv.notify_one();
-                } else if (droppedFull) {
-                    logEvent(WARNING, "ThreadPool worker queue full (" + std::to_string(maxPendingTasks) + "), dropping scheduled task");
                 }
                 lock.lock();
             }
@@ -1130,6 +1127,7 @@ public:
             }
         }
         timerCv.notify_all();
+        queueSpaceCv.notify_all();
         queueCv.notify_all();
         if (timerThread.joinable()) {
             timerThread.join();
@@ -1146,6 +1144,7 @@ private:
     std::priority_queue<Task, std::vector<Task>, TaskCmp> taskQueue;
     std::mutex taskMutex;
     std::condition_variable queueCv;
+    std::condition_variable queueSpaceCv;
 
     std::thread timerThread;
     std::priority_queue<TimedTask, std::vector<TimedTask>, TimedCmp> timedQueue;
@@ -1250,6 +1249,50 @@ bool isValidCanInterface(const std::string& interface) {
                      interface) != availableCanInterfaces.end();
 }
 
+// Per-client task state shared safely between client handler thread and ThreadPool workers
+struct ClientSession {
+    std::mutex mutex;
+    std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> taskPauses;  // Paused tasks are kept but don't run
+    std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> taskActive;  // Active tasks get rescheduled
+    std::unordered_map<std::string, std::string> taskDetails;  // Task details for status
+
+    // Counts only active tasks toward maxTasks and prunes inactive records when the map hits maxTasks.
+    bool reserveTaskSlot(const std::string& taskId,
+                         const std::shared_ptr<std::atomic<bool>>& pauseFlag,
+                         const std::shared_ptr<std::atomic<bool>>& activeFlag,
+                         const std::string& detail,
+                         std::vector<std::string>& prunedIdsOut,
+                         size_t maxTasks = MAX_TASKS_PER_CLIENT) {
+        std::lock_guard<std::mutex> lock(mutex);
+        size_t activeCount = 0;
+        for (const auto& [id, flag] : taskActive) {
+            if (flag && flag->load()) {
+                ++activeCount;
+            }
+        }
+        if (activeCount >= maxTasks) {
+            return false;
+        }
+        if (taskActive.size() >= maxTasks) {
+            for (auto it = taskActive.begin(); it != taskActive.end(); ) {
+                if (!it->second || !it->second->load()) {
+                    prunedIdsOut.push_back(it->first);
+                    taskPauses.erase(it->first);
+                    taskDetails.erase(it->first);
+                    it = taskActive.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        taskPauses[taskId] = pauseFlag;
+        taskActive[taskId] = activeFlag;
+        taskDetails[taskId] = detail;
+        return true;
+    }
+};
+
+#ifndef CANSERVER_NO_MAIN
 int main(int argc, char* argv[]) {
     // Save argv for potential exec-based restart
     std::vector<std::string> savedArgs;
@@ -1463,14 +1506,6 @@ int main(int argc, char* argv[]) {
         }
         logEvent(INFO, "Available CAN interfaces: " + ifaceList);
     }
-
-    // Per-client task state shared safely between client handler thread and ThreadPool workers
-    struct ClientSession {
-        std::mutex mutex;
-        std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> taskPauses;  // Paused tasks are kept but don't run
-        std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> taskActive;  // Active tasks get rescheduled
-        std::unordered_map<std::string, std::string> taskDetails;  // Task details for status
-    };
 
     // Tracks each client connection so main() can wake and join all client threads before destroying pool
     struct ActiveClient {
@@ -1822,15 +1857,21 @@ int main(int argc, char* argv[]) {
                 auto pauseFlag = std::make_shared<std::atomic<bool>>(false);
                 auto activeFlag = std::make_shared<std::atomic<bool>>(true);
 
-                {
-                    std::lock_guard<std::mutex> lock(clientSession->mutex);
-                    if (clientSession->taskActive.size() >= MAX_TASKS_PER_CLIENT) {
-                        errorOut = "ERROR: Maximum tasks per client (" + std::to_string(MAX_TASKS_PER_CLIENT) + ") reached\n";
-                        return "";
+                std::vector<std::string> prunedIds;
+                if (!clientSession->reserveTaskSlot(
+                        taskId,
+                        pauseFlag,
+                        activeFlag,
+                        commandString + " every " + std::to_string(intervalMs) + "ms priority " + std::to_string(priority),
+                        prunedIds)) {
+                    errorOut = "ERROR: Maximum tasks per client (" + std::to_string(MAX_TASKS_PER_CLIENT) + ") reached\n";
+                    return "";
+                }
+                if (!prunedIds.empty()) {
+                    std::lock_guard<std::mutex> errLock(globalErrorMutex);
+                    for (const auto& id : prunedIds) {
+                        globalTaskErrors.erase(id);
                     }
-                    clientSession->taskPauses[taskId] = pauseFlag;
-                    clientSession->taskActive[taskId] = activeFlag;
-                    clientSession->taskDetails[taskId] = commandString + " every " + std::to_string(intervalMs) + "ms priority " + std::to_string(priority);
                 }
 
                 // Use weak_ptr inside the callback to avoid a shared_ptr reference cycle
@@ -1901,15 +1942,21 @@ int main(int argc, char* argv[]) {
                 auto pauseFlag = std::make_shared<std::atomic<bool>>(false);
                 auto activeFlag = std::make_shared<std::atomic<bool>>(true);
 
-                {
-                    std::lock_guard<std::mutex> lock(clientSession->mutex);
-                    if (clientSession->taskActive.size() >= MAX_TASKS_PER_CLIENT) {
-                        errorOut = "ERROR: Maximum tasks per client (" + std::to_string(MAX_TASKS_PER_CLIENT) + ") reached\n";
-                        return "";
+                std::vector<std::string> prunedIds;
+                if (!clientSession->reserveTaskSlot(
+                        taskId,
+                        pauseFlag,
+                        activeFlag,
+                        commandString + " once after " + std::to_string(delayMs) + "ms priority " + std::to_string(priority),
+                        prunedIds)) {
+                    errorOut = "ERROR: Maximum tasks per client (" + std::to_string(MAX_TASKS_PER_CLIENT) + ") reached\n";
+                    return "";
+                }
+                if (!prunedIds.empty()) {
+                    std::lock_guard<std::mutex> errLock(globalErrorMutex);
+                    for (const auto& id : prunedIds) {
+                        globalTaskErrors.erase(id);
                     }
-                    clientSession->taskPauses[taskId] = pauseFlag;
-                    clientSession->taskActive[taskId] = activeFlag;
-                    clientSession->taskDetails[taskId] = commandString + " once after " + std::to_string(delayMs) + "ms priority " + std::to_string(priority);
                 }
 
                 // Use weak_ptr inside the callback to avoid a shared_ptr reference cycle
@@ -2253,3 +2300,4 @@ int main(int argc, char* argv[]) {
 
     return 0;
 }
+#endif // CANSERVER_NO_MAIN
