@@ -314,6 +314,39 @@ TEST(ClientSessionTest, InactiveTasksDoNotExhaustTaskLimitAndArePruned) {
     }
 }
 
+TEST(CommandValidationTest, RejectsShellInjectionAndInvalidHex) {
+    EXPECT_TRUE(isValidCanIdToken("123"));
+    EXPECT_TRUE(isValidCanIdToken("1FFFFFFF"));
+    EXPECT_FALSE(isValidCanIdToken("20000000"));
+    EXPECT_FALSE(isValidCanIdToken("123XYZ"));
+    EXPECT_FALSE(isValidCanIdToken("123;id"));
+    EXPECT_FALSE(isValidCanIdToken(""));
+
+    EXPECT_TRUE(isValidCanPayloadToken(""));
+    EXPECT_TRUE(isValidCanPayloadToken("DEADBEEF"));
+    EXPECT_TRUE(isValidCanPayloadToken("DE.AD-BE.EF"));
+    EXPECT_TRUE(isValidCanPayloadToken("R"));
+    EXPECT_TRUE(isValidCanPayloadToken("R4"));
+    EXPECT_FALSE(isValidCanPayloadToken("ABC"));
+    EXPECT_FALSE(isValidCanPayloadToken("AA;id>/tmp/x;"));
+    EXPECT_FALSE(isValidCanPayloadToken("$(whoami)"));
+    EXPECT_FALSE(isValidCanPayloadToken("AA\nid"));
+
+    EXPECT_TRUE(isSafeCansendCommand("cansend vcan0 123#DEADBEEF"));
+    EXPECT_TRUE(isSafeCansendCommand("cansend can0 1FFFFFFF#R8"));
+    EXPECT_FALSE(isSafeCansendCommand("cansend vcan0 123#AA;id"));
+    EXPECT_FALSE(isSafeCansendCommand("cansend vcan0 123#AA\necho pwned"));
+    EXPECT_FALSE(isSafeCansendCommand("cansend vcan0;id 123#AA"));
+    EXPECT_FALSE(isSafeCansendCommand("sh -c id vcan0 123#AA"));
+    EXPECT_FALSE(isSafeCansendCommand("cansend vcan0 123#AA extra"));
+
+    struct can_frame frame{};
+    std::string err;
+    EXPECT_TRUE(parseCanFrame("123#DEADBEEF", frame, err));
+    EXPECT_FALSE(parseCanFrame("123XYZ#00", frame, err));
+    EXPECT_FALSE(parseCanFrame("123#00;id", frame, err));
+}
+
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

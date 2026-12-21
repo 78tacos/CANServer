@@ -306,7 +306,7 @@ void logEvent(int level, const std::string& message) {
             return;
         } else {
             // best-effort make readable by shell
-            chmod(dir.c_str(), 0777); // ignore failure
+            chmod(dir.c_str(), 0755); // ignore failure
         }
     }
 
@@ -395,6 +395,78 @@ void trySetRealtimeScheduling(const std::string& threadName, int priority) {
     }
 }
 
+bool isSafeInterfaceName(const std::string& name) {
+    if (name.empty() || name.size() >= IFNAMSIZ) {
+        return false;
+    }
+    return std::all_of(name.begin(), name.end(), [](unsigned char c) {
+        return std::isalnum(c) != 0 || c == '_' || c == '-' || c == '.';
+    });
+}
+
+bool isValidCanIdToken(const std::string& id) {
+    if (id.empty() || id.size() > 8) {
+        return false;
+    }
+    if (!std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isxdigit(c) != 0; })) {
+        return false;
+    }
+    try {
+        size_t pos = 0;
+        unsigned long val = std::stoul(id, &pos, 16);
+        return pos == id.size() && val <= CAN_EFF_MASK;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool isValidCanPayloadToken(const std::string& payload) {
+    if (payload.empty()) {
+        return true;
+    }
+    if ((payload[0] == 'R' || payload[0] == 'r')) {
+        if (payload.size() == 1) return true;
+        if (payload.size() == 2 && payload[1] >= '0' && payload[1] <= '8') return true;
+        return false;
+    }
+    size_t hexCount = 0;
+    for (unsigned char c : payload) {
+        if (c == '.' || c == '-') {
+            continue;
+        }
+        if (std::isxdigit(c) == 0) {
+            return false;
+        }
+        ++hexCount;
+    }
+    return (hexCount % 2 == 0) && hexCount <= 128;
+}
+
+bool isSafeCansendCommand(const std::string& command) {
+    if (command.find_first_of("\r\n\0;|&$`\\\"'()<>", 0, 15) != std::string::npos) {
+        return false;
+    }
+    size_t sp1 = command.find(' ');
+    if (sp1 == std::string::npos) return false;
+    size_t sp2 = command.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos) return false;
+    if (command.find(' ', sp2 + 1) != std::string::npos) return false;
+
+    std::string prog = command.substr(0, sp1);
+    std::string iface = command.substr(sp1 + 1, sp2 - sp1 - 1);
+    std::string frame = command.substr(sp2 + 1);
+    if (prog != "cansend" || !isSafeInterfaceName(iface)) {
+        return false;
+    }
+    size_t hash = frame.find('#');
+    if (hash == std::string::npos || frame.find('#', hash + 1) != std::string::npos) {
+        return false;
+    }
+    std::string id = frame.substr(0, hash);
+    std::string payload = frame.substr(hash + 1);
+    return isValidCanIdToken(id) && isValidCanPayloadToken(payload);
+}
+
 // Persistent shell for cansend
 struct PersistentShell {
     pid_t pid = -1;
@@ -473,6 +545,10 @@ struct PersistentShell {
     }
     
     bool sendCommand(const std::string& command) {
+        if (!isSafeCansendCommand(command)) {
+            logEvent(ERROR, "Refusing unsafe command for persistent shell: " + command);
+            return false;
+        }
         std::lock_guard<std::mutex> lock(mutex);
         if (!alive || stdin_fd < 0) {
             return false;
@@ -577,7 +653,13 @@ bool parseCanFrame(const std::string& frameStr, struct can_frame& frame, std::st
 
     unsigned long canId = 0;
     try {
-        canId = std::stoul(idStr, nullptr, 16);
+        size_t pos = 0;
+        canId = std::stoul(idStr, &pos, 16);
+        if (pos != idStr.size() ||
+            !std::all_of(idStr.begin(), idStr.end(), [](unsigned char c) { return std::isxdigit(c) != 0; })) {
+            error = "Invalid CAN ID";
+            return false;
+        }
     } catch (...) {
         error = "Invalid CAN ID";
         return false;
@@ -605,6 +687,10 @@ bool parseCanFrame(const std::string& frameStr, struct can_frame& frame, std::st
         if (std::isspace(static_cast<unsigned char>(c)) || c == '.' || c == '-') {
             continue;
         }
+        if (!std::isxdigit(static_cast<unsigned char>(c))) {
+            error = "Invalid payload byte";
+            return false;
+        }
         hexData.push_back(c);
     }
 
@@ -629,7 +715,12 @@ bool parseCanFrame(const std::string& frameStr, struct can_frame& frame, std::st
     for (size_t i = 0; i < byteCount; ++i) {
         std::string byteStr = hexData.substr(i * 2, 2);
         try {
-            frame.data[i] = static_cast<__u8>(std::stoul(byteStr, nullptr, 16));
+            size_t pos = 0;
+            frame.data[i] = static_cast<__u8>(std::stoul(byteStr, &pos, 16));
+            if (pos != byteStr.size()) {
+                error = "Invalid payload byte";
+                return false;
+            }
         } catch (...) {
             error = "Invalid payload byte";
             return false;
@@ -835,6 +926,17 @@ bool runCansendFallback(const std::string& command,
     
     logEvent(DEBUG, "Using vfork/exec for: " + command);
     
+    if (!isSafeCansendCommand(command)) {
+        if (activeFlag) {
+            activeFlag->store(false);
+        }
+        std::string errorMsg = "Refusing unsafe cansend command";
+        logEvent(ERROR, "Task " + taskId + " stopped: " + errorMsg + ": " + command);
+        std::lock_guard<std::mutex> lock(globalErrorMutex);
+        globalTaskErrors[taskId] = errorMsg;
+        return false;
+    }
+
     // Fallback: use vfork/exec per send
     // Parse command to extract cansend arguments
     // Expected format: "cansend <interface> <can_id>#<data>"
@@ -845,13 +947,12 @@ bool runCansendFallback(const std::string& command,
     pid_t pid = vfork();  // vfork is much faster than fork for exec
     if (pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGTERM);
-        // Direct exec without shell - much faster
+        // Direct exec without shell — never fall back to /bin/sh -c.
         if (!interface.empty() && !frame.empty()) {
             execl("/usr/bin/cansend", "cansend", interface.c_str(), frame.c_str(), nullptr);
+            execlp("cansend", "cansend", interface.c_str(), frame.c_str(), nullptr);
         }
-        // Fallback to shell if parsing failed
-        execl("/bin/sh", "sh", "-c", command.c_str(), nullptr);
-        _exit(1);
+        _exit(127);
     } else if (pid > 0) {
         {
             std::lock_guard<std::mutex> lock(globalPidMutex);
@@ -1198,7 +1299,7 @@ std::vector<std::string> discoverCanInterfaces() {
                             detectionMethod = "type=280";
                         }
                     }
-                } else if (nameMatch) {
+                } else if (nameMatch && isSafeInterfaceName(ifaceName)) {
                     // Final fallback: if name matches, check if it exists via ip command
                     std::string checkCmd = "ip link show " + ifaceName + " 2>/dev/null | grep -q 'can\\|vcan'";
                     if (system(checkCmd.c_str()) == 0) {
@@ -1402,7 +1503,14 @@ int main(int argc, char* argv[]) {
 
     // Convert port string to int
     try {
-        ::port = std::stoi(*port);
+        size_t pos = 0;
+        int parsedPort = std::stoi(*port, &pos);
+        if (pos != port->size() || parsedPort < 1 || parsedPort > 65535) {
+            std::cerr << "Invalid port number in configuration file!\n";
+            logEvent(ERROR, "Invalid port number in configuration file!");
+            return 1;
+        }
+        ::port = parsedPort;
     } catch (const std::exception& e) {
         std::cerr << "Invalid port number in configuration file!\n";
         logEvent(ERROR, "Invalid port number in configuration file!");
@@ -2066,6 +2174,16 @@ int main(int argc, char* argv[]) {
                     }
                 }
 
+                if (!isValidCanIdToken(canId)) {
+                    errorMsg = "ERROR: Invalid CAN ID '" + canId + "'. Expected 1-8 hex digits (<= 1FFFFFFF).\n";
+                    return false;
+                }
+
+                if (!isValidCanPayloadToken(canPayload)) {
+                    errorMsg = "ERROR: Invalid CAN payload '" + canPayload + "'. Expected even hex bytes or R[0-8].\n";
+                    return false;
+                }
+
                 if (!isValidCanInterface(canBus)) {
                     errorMsg = "ERROR: CAN interface '" + canBus + "' is not available. Use LIST_CAN_INTERFACES to see available interfaces.\n";
                     return false;
@@ -2073,7 +2191,12 @@ int main(int argc, char* argv[]) {
 
                 int intervalMs;
                 try {
-                    intervalMs = std::stoi(timeStr);
+                    size_t pos = 0;
+                    intervalMs = std::stoi(timeStr, &pos);
+                    if (pos != timeStr.size()) {
+                        errorMsg = "ERROR: Invalid time value\n";
+                        return false;
+                    }
                 } catch (...) {
                     errorMsg = "ERROR: Invalid time value\n";
                     return false;
